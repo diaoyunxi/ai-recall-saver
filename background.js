@@ -53,8 +53,50 @@ function setBadge(count) {
   });
 }
 
-// 存储各 tab 的撤回计数
-const tabCounts = {};
+// ---------- 各 tab 的撤回计数 ----------
+// MV3 Service Worker 会被浏览器随时挂起并重新执行本文件，模块级内存变量
+// 在重启后全部清零：内容脚本已经上报过 N 条撤回，用户切回该标签页时角标
+// 却变回 0（onActivated 只能读到空的 tabCounts）。
+// 改存 chrome.storage.session：随浏览器会话保留、重启浏览器自动清空，
+// 与标签页生命周期一致；老版本 Chrome 没有 session 时回退到 local。
+const COUNT_STORAGE = chrome.storage.session || chrome.storage.local;
+const TAB_COUNTS_KEY = "tabCounts";
+
+async function readTabCounts() {
+  try {
+    const res = await COUNT_STORAGE.get(TAB_COUNTS_KEY);
+    const value = res && res[TAB_COUNTS_KEY];
+    return value && typeof value === "object" ? value : {};
+  } catch (e) {
+    console.error('[ai-recall-saver] read tabCounts failed:', e);
+    return {};
+  }
+}
+
+async function writeTabCounts(counts) {
+  try {
+    await COUNT_STORAGE.set({ [TAB_COUNTS_KEY]: counts });
+  } catch (e) {
+    console.error('[ai-recall-saver] write tabCounts failed:', e);
+  }
+}
+
+async function setTabCount(tabId, count) {
+  const counts = await readTabCounts();
+  counts[tabId] = count;
+  await writeTabCounts(counts);
+}
+
+async function removeTabCount(tabId) {
+  const counts = await readTabCounts();
+  delete counts[tabId];
+  await writeTabCounts(counts);
+}
+
+async function badgeForTab(tabId) {
+  const counts = await readTabCounts();
+  setBadge(counts[tabId] || 0);
+}
 
 // ---------- 自动更新检查 ----------
 function compareVersion(a, b) {
@@ -125,12 +167,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   switch (msg.type) {
     case "CONTENT_READY":
       if (sender.tab && sender.tab.id != null) {
-        setBadge(tabCounts[sender.tab.id] || 0);
+        badgeForTab(sender.tab.id);
       }
       break;
     case "UPDATE_BADGE": {
       const tabId = sender.tab && sender.tab.id;
-      if (tabId != null) tabCounts[tabId] = msg.count || 0;
+      if (tabId != null) setTabCount(tabId, msg.count || 0);
       // 仅更新当前活动 tab 的角标
       chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         if (tabs[0] && tabs[0].id === tabId) setBadge(msg.count || 0);
@@ -179,14 +221,14 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   }
 });
 
-// 切换标签页时更新角标
+// 切换标签页时更新角标（从 session 读取，SW 重启后仍是真实计数）
 chrome.tabs.onActivated.addListener((activeInfo) => {
-  setBadge(tabCounts[activeInfo.tabId] || 0);
+  badgeForTab(activeInfo.tabId);
 });
 
-// 标签页关闭时清理 tabCounts，防止长期运行时内存泄漏
+// 标签页关闭时清理计数，防止长期运行时无用数据累积
 chrome.tabs.onRemoved.addListener((tabId) => {
-  delete tabCounts[tabId];
+  removeTabCount(tabId);
 });
 
 // 浏览器启动时检查更新
