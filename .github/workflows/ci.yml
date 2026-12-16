@@ -14,8 +14,21 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '20'
-      - run: npm ci || true
-      - run: npx eslint . --ext .js,.ts --max-warnings 0 || true
+      # 仓库没有 package.json 时 npm ci / npx eslint 必然失败，原来用 `|| true`
+      # 把失败一并吞掉，等于没有任何检查；改为条件执行 + 始终生效的语法/资源校验
+      - name: Lint (npm project only)
+        run: |
+          if [ -f package.json ]; then
+            npm ci
+            npx eslint . --ext .js,.ts --max-warnings 0
+          else
+            echo "无 package.json，跳过 eslint"
+          fi
+      - name: JS syntax and extension resource checks
+        run: |
+          set -e
+          for f in $(git ls-files '*.js'); do node --check "$f"; done
+          node tests/verify_content_init.js
 
   build:
     runs-on: ubuntu-latest
@@ -25,5 +38,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '20'
-      - run: npm ci || true
-      - run: npm run build --if-present || true
+      - name: Build (if present)
+        run: |
+          if [ -f package.json ]; then
+            npm ci
+            npm run build --if-present
+          else
+            echo "无 package.json，跳过构建"
+          fi
