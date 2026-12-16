@@ -37,10 +37,25 @@
   const STORE = window.__AISaver__ || (window.__AISaver__ = {});
   STORE.records = STORE.records || [];
 
+  // 站点配置（由先加载的 content/sites.js 提供；必须在 STORAGE_KEY 之前定义）
+  const SITE = window.AISaverSites
+    ? window.AISaverSites.getSiteConfig(location.hostname)
+    : {
+        name: location.hostname,
+        rootSelectors: ["main", "body"],
+        messageSelectors: [],
+        contentSelectors: [],
+        assistantHints: [],
+        regenerateSelectors: [],
+        excludeSelectors: []
+      };
+
   // ============================================================
   // 记录持久化：保存到 chrome.storage.local，页面刷新后恢复
   // ============================================================
-  const STORAGE_KEY = "aisaver_records_" + (typeof SITE !== "undefined" ? SITE.name : "default");
+  // 注意：SITE 是本作用域稍后曾用 const 声明的变量，typeof 不能绕过 TDZ，
+  // 因此定义已上移；否则整个 content script 会在初始化时抛 ReferenceError。
+  const STORAGE_KEY = "aisaver_records_" + (SITE.name || "default");
   let _persistTimer = null;
 
   function persistRecords() {
@@ -168,18 +183,6 @@
       });
     } catch (e) { console.debug("[recall-saver]", e); }
   }
-
-  const SITE = window.AISaverSites
-    ? window.AISaverSites.getSiteConfig(location.hostname)
-    : {
-        name: location.hostname,
-        rootSelectors: ["main", "body"],
-        messageSelectors: [],
-        contentSelectors: [],
-        assistantHints: [],
-        regenerateSelectors: [],
-        excludeSelectors: []
-      };
 
   // ============================================================
   // 工具函数
