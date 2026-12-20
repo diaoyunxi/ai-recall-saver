@@ -81,21 +81,39 @@ async function writeTabCounts(counts) {
   }
 }
 
-async function setTabCount(tabId, count) {
-  const counts = await readTabCounts();
-  counts[tabId] = count;
-  await writeTabCounts(counts);
+// tabCounts 是 read-modify-write：多个标签页几乎同时上报 UPDATE_BADGE，
+// 或关闭标签页与上报并发时，两个任务会读到同一份旧快照，后写回的把先写回的
+// 覆盖掉（角标计数丢失 / 已关闭标签页的计数残留）。串行化这些操作，读操作
+// 也排进同一队列，保证 CONTENT_READY、onActivated 能看到已提交的写入。
+let tabCountsQueue = Promise.resolve();
+
+function withTabCounts(task) {
+  const op = tabCountsQueue.catch(() => {}).then(task);
+  tabCountsQueue = op.catch(() => {});
+  return op;
 }
 
-async function removeTabCount(tabId) {
-  const counts = await readTabCounts();
-  delete counts[tabId];
-  await writeTabCounts(counts);
+function setTabCount(tabId, count) {
+  return withTabCounts(async () => {
+    const counts = await readTabCounts();
+    counts[tabId] = count;
+    await writeTabCounts(counts);
+  });
 }
 
-async function badgeForTab(tabId) {
-  const counts = await readTabCounts();
-  setBadge(counts[tabId] || 0);
+function removeTabCount(tabId) {
+  return withTabCounts(async () => {
+    const counts = await readTabCounts();
+    delete counts[tabId];
+    await writeTabCounts(counts);
+  });
+}
+
+function badgeForTab(tabId) {
+  return withTabCounts(async () => {
+    const counts = await readTabCounts();
+    setBadge(counts[tabId] || 0);
+  });
 }
 
 // ---------- 自动更新检查 ----------

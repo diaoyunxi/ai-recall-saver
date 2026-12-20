@@ -30,6 +30,7 @@ jobs:
           # NUL 分隔，路径含空格也不会被拆成多个参数
           while IFS= read -r -d '' f; do node --check "$f"; done < <(git ls-files -z '*.js')
           node tests/verify_content_init.js
+          node --test tests/background_regression.test.mjs
 
   build:
     runs-on: ubuntu-latest
