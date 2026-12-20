@@ -81,19 +81,36 @@ async function writeTabCounts(counts) {
   }
 }
 
+// tabCounts 是 read-modify-write：MV3 里多个标签页的 UPDATE_BADGE 消息、
+// 标签页关闭事件会在同一个事件循环里并发触发。两次 readTabCounts() 若都读到
+// 同一份旧值，后写回的会整体覆盖先写回的，导致某个 tab 的计数永久丢失。
+// 用一条队列把所有修改串行化；单次失败不影响队列后续操作。
+let tabCountsQueue = Promise.resolve();
+
+function mutateTabCounts(mutator) {
+  const op = tabCountsQueue.catch(() => {}).then(async () => {
+    const counts = await readTabCounts();
+    mutator(counts);
+    await writeTabCounts(counts);
+    return counts;
+  });
+  tabCountsQueue = op.catch((e) => {
+    console.error('[ai-recall-saver] tabCounts 更新失败:', e);
+  });
+  return tabCountsQueue;
+}
+
 async function setTabCount(tabId, count) {
-  const counts = await readTabCounts();
-  counts[tabId] = count;
-  await writeTabCounts(counts);
+  await mutateTabCounts((counts) => { counts[tabId] = count; });
 }
 
 async function removeTabCount(tabId) {
-  const counts = await readTabCounts();
-  delete counts[tabId];
-  await writeTabCounts(counts);
+  await mutateTabCounts((counts) => { delete counts[tabId]; });
 }
 
 async function badgeForTab(tabId) {
+  // 等已排队的写入落盘后再读，避免切标签页时读到写入中途的旧快照
+  await tabCountsQueue.catch(() => {});
   const counts = await readTabCounts();
   setBadge(counts[tabId] || 0);
 }
