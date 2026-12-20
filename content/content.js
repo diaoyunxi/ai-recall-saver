@@ -60,11 +60,13 @@
   let _persistTimer = null;
   let _recordsDirty = false;    // 启动读取尚未完成时本页已有新增/清空
   let _recordsCleared = false;  // 用户显式清空，不能被旧快照或其它标签页恢复
+  let _clearedAt = 0;           // 清空时刻，用于区分「清空前的旧记录」与「清空后的新记录」
   let _startupLoaded = false;
 
   function markRecordsDirty(cleared) {
     _recordsDirty = true;
     _recordsCleared = !!cleared;
+    if (cleared) _clearedAt = Date.now();
   }
 
   // 按 id 去重合并两份记录（较新者胜），用于启动竞态与跨标签页协调
@@ -217,8 +219,9 @@
           DEBUG_MODE = !!changes.debugMode.newValue;
           debug("调试模式", DEBUG_MODE ? "开启" : "关闭");
         }
-        // 其它标签页写入后把新记录并入本页内存；清空状态不被别的标签页撤销
-        if (changes[STORAGE_KEY] && _startupLoaded && !_recordsCleared) {
+        // 其它标签页写入后把新记录并入本页内存；清空前的旧快照不能复活，
+        // 但清空之后其它标签页新捕获的记录仍需同步过来
+        if (changes[STORAGE_KEY] && _startupLoaded) {
           const incoming = changes[STORAGE_KEY].newValue;
           const previous = changes[STORAGE_KEY].oldValue;
           if (Array.isArray(incoming) && incoming.length === 0
@@ -230,7 +233,10 @@
             return;
           }
           if (Array.isArray(incoming)) {
-            const merged = mergeRecords(STORE.records, incoming);
+            const fresh = _clearedAt
+              ? incoming.filter(r => r && (r.capturedAt || r.timestamp || 0) > _clearedAt)
+              : incoming;
+            const merged = mergeRecords(STORE.records, fresh);
             if (merged.length !== STORE.records.length) {
               STORE.records = merged;
               renderList();
