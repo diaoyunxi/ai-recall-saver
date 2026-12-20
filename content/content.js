@@ -55,8 +55,36 @@
   // ============================================================
   // 注意：SITE 是本作用域稍后曾用 const 声明的变量，typeof 不能绕过 TDZ，
   // 因此定义已上移；否则整个 content script 会在初始化时抛 ReferenceError。
-  const STORAGE_KEY = "aisaver_records_" + (SITE.name || "default");
+  // 不同主机即便配置了相同的显示名也必须各用各的 key，避免记录互相串台
+  const STORAGE_KEY = "aisaver_records_" + (SITE.name || "default") + "_" + location.hostname;
   let _persistTimer = null;
+  let _recordsDirty = false;    // 启动读取尚未完成时本页已有新增/清空
+  let _recordsCleared = false;  // 用户显式清空，不能被旧快照或其它标签页恢复
+  let _startupLoaded = false;
+
+  function markRecordsDirty(cleared) {
+    _recordsDirty = true;
+    _recordsCleared = !!cleared;
+  }
+
+  // 按 id 去重合并两份记录（较新者胜），用于启动竞态与跨标签页协调
+  function mergeRecords(...lists) {
+    const byId = new Map();
+    for (const list of lists) {
+      for (const r of (Array.isArray(list) ? list : [])) {
+        if (!r || typeof r !== "object") continue;
+        const key = r.id != null ? String(r.id)
+          : `${r.site}|${r.timestamp}|${String(r.text || "").slice(0, 80)}`;
+        const prev = byId.get(key);
+        if (!prev || (r.capturedAt || r.timestamp || 0) >= (prev.capturedAt || prev.timestamp || 0)) {
+          byId.set(key, r);
+        }
+      }
+    }
+    return Array.from(byId.values())
+      .sort((a, b) => (b.capturedAt || b.timestamp || 0) - (a.capturedAt || a.timestamp || 0))
+      .slice(0, 500);
+  }
 
   function persistRecords() {
     // 防抖：500ms 内多次修改只保存一次
@@ -69,7 +97,16 @@
           text: r.text, html: r.html, timestamp: r.timestamp,
           capturedAt: r.capturedAt, preview: r.preview
         }));
-        chrome.storage.local.set({ [STORAGE_KEY]: slim });
+        if (_recordsCleared) {
+          // 显式清空必须以空数组落盘，不能把其它标签页刚写回的旧记录合并回来
+          chrome.storage.local.set({ [STORAGE_KEY]: [] });
+          return;
+        }
+        // 先读最新存储再按 id 合并，避免本标签页的旧内存快照覆盖其它标签页记录
+        chrome.storage.local.get(STORAGE_KEY, (res) => {
+          const stored = res && res[STORAGE_KEY];
+          chrome.storage.local.set({ [STORAGE_KEY]: mergeRecords(stored, slim) });
+        });
       } catch (e) {
         // 存储失败不影响功能
         console.warn("[AI撤回保存器] 记录持久化失败:", e);
@@ -179,6 +216,27 @@
         if (changes.debugMode) {
           DEBUG_MODE = !!changes.debugMode.newValue;
           debug("调试模式", DEBUG_MODE ? "开启" : "关闭");
+        }
+        // 其它标签页写入后把新记录并入本页内存；清空状态不被别的标签页撤销
+        if (changes[STORAGE_KEY] && _startupLoaded && !_recordsCleared) {
+          const incoming = changes[STORAGE_KEY].newValue;
+          const previous = changes[STORAGE_KEY].oldValue;
+          if (Array.isArray(incoming) && incoming.length === 0
+              && Array.isArray(previous) && previous.length > 0) {
+            // 其它标签页清空了记录：同步清空，避免下一次写回把旧记录复活
+            STORE.records = [];
+            renderList();
+            updateBadge();
+            return;
+          }
+          if (Array.isArray(incoming)) {
+            const merged = mergeRecords(STORE.records, incoming);
+            if (merged.length !== STORE.records.length) {
+              STORE.records = merged;
+              renderList();
+              updateBadge();
+            }
+          }
         }
       });
     } catch (e) { console.debug("[recall-saver]", e); }
@@ -686,6 +744,7 @@ function escapeHtml(s) {
     };
     STORE.records.unshift(record);
     if (STORE.records.length > 500) STORE.records.length = 500;
+    markRecordsDirty(false);
     persistRecords();
     debug("新增撤回记录", { reason, textLen: text.length, preview: truncate(text, 60) });
     onNewRecord(record);
@@ -774,6 +833,7 @@ function escapeHtml(s) {
     panelEl.querySelector('[data-act="clear"]').addEventListener("click", () => {
       if (confirm("确定清空当前页面的所有撤回记录？（仅清空内存，不可恢复）")) {
         STORE.records.length = 0;
+        markRecordsDirty(true);
         persistRecords();
         renderList();
         updateBadge();
@@ -1160,6 +1220,7 @@ function escapeHtml(s) {
       }
       if (msg.type === "CLEAR_RECORDS") {
         STORE.records.length = 0;
+        markRecordsDirty(true);
         persistRecords();
         renderList();
         updateBadge();
@@ -1219,9 +1280,12 @@ function escapeHtml(s) {
     try { chrome.runtime.sendMessage({ type: "CONTENT_READY", site: SITE.name }); } catch (e) { console.debug("[recall-saver]", e); }
     // 从 chrome.storage.local 恢复上次保存的记录
     loadPersistedRecords().then(saved => {
-      if (saved.length > 0) {
-        STORE.records = saved;
-        debug(`从存储恢复了 ${saved.length} 条记录`);
+      _startupLoaded = true;
+      if (_recordsCleared) return; // 读取期间用户已清空，旧快照不能复活
+      // 读取 pending 期间的新增必须保留：合并而不是整体替换
+      STORE.records = _recordsDirty ? mergeRecords(saved, STORE.records) : saved;
+      if (STORE.records.length > 0) {
+        debug(`记录存储已同步 ${STORE.records.length} 条`);
         renderList();
         updateBadge();
       }
